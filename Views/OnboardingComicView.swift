@@ -56,10 +56,10 @@ struct OnboardingComicView: View {
 
     init(
         onFinish: @escaping () -> Void = {},
-        onSkip: @escaping () -> Void = {}
+        onSkip: (() -> Void)? = nil
     ) {
         self.onFinish = onFinish
-        self.onSkip = onSkip
+        self.onSkip = onSkip ?? onFinish
     }
 
     @State private var showTapToStart: Bool = true
@@ -327,7 +327,7 @@ struct OnboardingComicView: View {
         }
     }
 
-    // manual "next" action
+    // manual "next" and "back" actions
 
     private func stepNext() {
         if revealIndex < totalPanels - 1 {
