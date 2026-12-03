@@ -18,7 +18,7 @@ struct GhostTheft: Identifiable {
 class GameManager: ObservableObject {
 
     @Published var inspectedTeammate: Teammate? = nil
-    
+
     @Published var teammates: [Teammate] = [
         Teammate(character: .vampireAssassin, hp: 3),
         Teammate(character: .knight, hp: 3),
@@ -63,6 +63,26 @@ class GameManager: ObservableObject {
     @Published var resolutionBannerText: String = ""
     @Published var coinFlipResultText: String? = nil
 
+    // MARK: - Turn-Wide Modifiers & KO Tracking
+
+    private var roundParticipants: [UUID] = []
+    private var deathReasons: [UUID: String] = [:]
+    private var deferGhostForActorID: UUID? = nil
+
+    private var doubleDamageTeammateIDs: Set<UUID> = []
+    private var doubleHealTeammateIDs: Set<UUID> = []
+    private var bonkShielded: Bool = false
+    private var bonkDoubleHeal: Bool = false
+    private var tankTeammateID: UUID? = nil
+    private var tankReversed: Bool = false
+    private var saviorTeammateID: UUID? = nil
+    private var saviorReversed: Bool = false
+
+    // Per-step feedback accumulators
+    private var stepDamageTaken: [UUID: Int] = [:]
+    private var stepHealReceived: [UUID: Int] = [:]
+    private var stepBannerNotes: [String] = []
+
     // MARK: - Bonk Effects
 
     @Published var bonkIsFlashingHit: Bool = false
@@ -93,7 +113,7 @@ class GameManager: ObservableObject {
         }
 
         return teammates[nextIndex..<teammates.count].contains {
-            !$0.isGhost
+            roundParticipants.contains($0.id)
         }
     }
 
@@ -167,6 +187,9 @@ class GameManager: ObservableObject {
             return
         }
 
+        clearTurnWideEffects()
+        roundParticipants = livingTeammates.map { $0.id }
+
         // All living teammates select their move.
         for teammate in livingTeammates {
             _ = teammate.resolveSelectedMove(
@@ -175,8 +198,11 @@ class GameManager: ObservableObject {
             )
         }
 
-        guard let firstLivingIndex = teammates.firstIndex(
-            where: { !$0.isGhost }
+        // Activate turn-wide effects before anyone resolves.
+        setupTurnWideEffects()
+
+        guard let firstIndex = teammates.firstIndex(
+            where: { roundParticipants.contains($0.id) }
         ) else {
             return
         }
@@ -189,9 +215,62 @@ class GameManager: ObservableObject {
             isResolving = true
         }
 
-        presentAndResolveTeammate(at: firstLivingIndex)
-        
+        presentAndResolveTeammate(at: firstIndex)
+
         inspectedTeammate = nil
+    }
+
+    private func setupTurnWideEffects() {
+        for teammate in livingTeammates {
+            guard let move = teammate.chosenMove else { continue }
+            let isReversed = (teammate.assignedCard ?? .doNothing) == .reverse
+
+            switch move.effect {
+            case .removeArmor:
+                if isReversed {
+                    doubleHealTeammateIDs.insert(teammate.id)
+                } else {
+                    doubleDamageTeammateIDs.insert(teammate.id)
+                }
+            case .holyShield:
+                if isReversed {
+                    bonkDoubleHeal = true
+                } else {
+                    bonkShielded = true
+                }
+            case .tank:
+                if isReversed {
+                    tankReversed = true
+                } else {
+                    tankTeammateID = teammate.id
+                }
+            case .accidentalSavior:
+                if isReversed {
+                    saviorReversed = true
+                } else {
+                    saviorTeammateID = teammate.id
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func clearTurnWideEffects() {
+        roundParticipants.removeAll()
+        deathReasons.removeAll()
+        deferGhostForActorID = nil
+        doubleDamageTeammateIDs.removeAll()
+        doubleHealTeammateIDs.removeAll()
+        bonkShielded = false
+        bonkDoubleHeal = false
+        tankTeammateID = nil
+        tankReversed = false
+        saviorTeammateID = nil
+        saviorReversed = false
+        stepDamageTaken.removeAll()
+        stepHealReceived.removeAll()
+        stepBannerNotes.removeAll()
     }
 
     func advanceResolutionStep() {
@@ -205,11 +284,11 @@ class GameManager: ObservableObject {
         let nextStartIndex = activeResolvingIndex + 1
 
         if nextStartIndex < teammates.count,
-           let nextLivingIndex = teammates[
+           let nextIndex = teammates[
                nextStartIndex..<teammates.count
-           ].firstIndex(where: { !$0.isGhost }) {
+           ].firstIndex(where: { roundParticipants.contains($0.id) }) {
 
-            presentAndResolveTeammate(at: nextLivingIndex)
+            presentAndResolveTeammate(at: nextIndex)
         } else {
             finishEncounterRound()
         }
@@ -220,6 +299,10 @@ class GameManager: ObservableObject {
             mate.floatingFeedback = nil
             mate.isFlashingHit = false
         }
+
+        stepDamageTaken.removeAll()
+        stepHealReceived.removeAll()
+        stepBannerNotes.removeAll()
 
         bonkDamagePopup = nil
         bonkIsFlashingHit = false
@@ -261,6 +344,7 @@ class GameManager: ObservableObject {
 
     private func finishEncounterRound() {
         AudioManager.shared.playEffect(named: "round_end")
+        clearTurnWideEffects()
 
         withAnimation(
             .spring(response: 0.45, dampingFraction: 0.8)
@@ -284,15 +368,35 @@ class GameManager: ObservableObject {
         }
     }
 
+    private func addStepBannerNote(_ note: String) {
+        if !stepBannerNotes.contains(note) {
+            stepBannerNotes.append(note)
+        }
+    }
+
     // MARK: - Core Effects and Healer Steps
 
     private func applyMoveEffect(for actor: Teammate) {
+        // If this teammate was KO'd earlier in the same encounter, explain how they died.
+        if actor.isGhost {
+            actor.feedbackIsHeal = false
+            actor.floatingFeedback = "KO'd!"
+            if let reason = deathReasons[actor.id] {
+                resolutionBannerText = "\(actor.name) was KO'd earlier this round (\(reason))!"
+            } else {
+                resolutionBannerText = "\(actor.name) was already KO'd this round and became a Ghost!"
+            }
+            return
+        }
+
         guard let move = actor.chosenMove else {
             return
         }
 
         let response = actor.assignedCard ?? .doNothing
         let isReversed = response == .reverse
+        let hasHealCard = response == .heal
+        var isSnackBreakInstantKO = false
 
         if isReversed {
             AudioManager.shared.playEffect(named: "reverse")
@@ -302,10 +406,8 @@ class GameManager: ObservableObject {
             TeammateActingState.self
         )
 
-        // Apply the healer's Heal Card first.
-        if response == .heal {
-            healTeammate(actor, amount: 1)
-        }
+        // Defer ghosting if the Heal card will run after their move.
+        deferGhostForActorID = hasHealCard ? actor.id : nil
 
         // Resolve the teammate's effect.
         switch move.effect {
@@ -315,7 +417,7 @@ class GameManager: ObservableObject {
                 resolutionBannerText =
                     "Reverse turns \(actor.name)'s attack into +\(dmg) HP for Bonk!"
             } else {
-                damageBonk(amount: dmg)
+                damageBonk(amount: dmg, source: "\(actor.name)'s Attack")
                 resolutionBannerText =
                     "\(actor.name) hits Bonk for \(dmg)!"
             }
@@ -326,7 +428,7 @@ class GameManager: ObservableObject {
                 resolutionBannerText =
                     "Reverse turns Mighty Swing into +2 HP for Bonk!"
             } else {
-                damageBonk(amount: 2)
+                damageBonk(amount: 2, source: "Mighty Swing")
                 resolutionBannerText =
                     "Knight lands Mighty Swing for 2 damage!"
             }
@@ -337,7 +439,7 @@ class GameManager: ObservableObject {
                 resolutionBannerText =
                     "Reverse turns Rally into +3 HP for Bonk!"
             } else {
-                damageBonk(amount: 3)
+                damageBonk(amount: 3, source: "Rally")
                 resolutionBannerText =
                     "Rally deals 3 massive damage to Bonk!"
             }
@@ -352,7 +454,7 @@ class GameManager: ObservableObject {
                     "Reverse turns BIG Bomb into +1 HP for all living allies!"
             } else {
                 for ally in livingTeammates {
-                    damageTeammate(ally, amount: 1)
+                    damageTeammate(ally, amount: 1, source: "BIG Bomb")
                 }
 
                 resolutionBannerText =
@@ -362,7 +464,7 @@ class GameManager: ObservableObject {
         case .friendlyFizzle:
             if isReversed {
                 for ally in livingTeammates {
-                    damageTeammate(ally, amount: 1)
+                    damageTeammate(ally, amount: 1, source: "Reversed Friendly Fizzle")
                 }
 
                 resolutionBannerText =
@@ -393,7 +495,7 @@ class GameManager: ObservableObject {
                         "Heads + Reverse! Miscalculation heals all living allies for 1!"
                 } else {
                     for ally in livingTeammates {
-                        damageTeammate(ally, amount: 1)
+                        damageTeammate(ally, amount: 1, source: "Miscalculation")
                     }
 
                     resolutionBannerText =
@@ -421,7 +523,7 @@ class GameManager: ObservableObject {
                     resolutionBannerText =
                         "Heads + Reverse! Hot Potato heals \(targetAlly.name) for 1!"
                 } else {
-                    damageTeammate(targetAlly, amount: 1)
+                    damageTeammate(targetAlly, amount: 1, source: "Hot Potato")
                     resolutionBannerText =
                         "Heads! Hot Potato explodes on \(targetAlly.name)!"
                 }
@@ -431,21 +533,38 @@ class GameManager: ObservableObject {
                     resolutionBannerText =
                         "Tails + Reverse! Hot Potato heals Bonk for 1!"
                 } else {
-                    damageBonk(amount: 1)
+                    damageBonk(amount: 1, source: "Hot Potato")
                     resolutionBannerText =
                         "Tails! Hot Potato hits Bonk for 1!"
                 }
             }
 
-        case .noodleLegs, .explosiveApology:
+        case .noodleLegs:
             if isReversed {
                 healTeammate(actor, amount: 2)
                 resolutionBannerText =
                     "Reverse turns self-damage into +2 HP for \(actor.name)!"
             } else {
-                damageTeammate(actor, amount: 2)
+                damageTeammate(actor, amount: 2, allowRedirect: false, source: "Noodle Legs")
                 resolutionBannerText =
                     "\(actor.name) takes 2 self-damage!"
+            }
+
+        case .explosiveApology:
+            let lowestAlly = livingTeammates
+                .filter { $0.id != actor.id }
+                .min(by: { $0.hp < $1.hp }) ?? actor
+
+            if isReversed {
+                healTeammate(actor, amount: 2)
+                damageTeammate(lowestAlly, amount: 1, source: "Reversed Explosive Apology")
+                resolutionBannerText =
+                    "Reverse! \(actor.name) heals 2 HP and \(lowestAlly.name) takes 1 damage!"
+            } else {
+                damageTeammate(actor, amount: 2, allowRedirect: false, source: "Explosive Apology")
+                healTeammate(lowestAlly, amount: 1)
+                resolutionBannerText =
+                    "\(actor.name) takes 2 damage and heals \(lowestAlly.name) for +1 HP!"
             }
 
         case .oopsTheresARock:
@@ -454,7 +573,7 @@ class GameManager: ObservableObject {
                 resolutionBannerText =
                     "Reverse turns the rock trip into +1 HP for \(actor.name)!"
             } else {
-                damageTeammate(actor, amount: 1)
+                damageTeammate(actor, amount: 1, allowRedirect: false, source: "Tripping on a rock")
                 resolutionBannerText =
                     "\(actor.name) trips on a rock and takes 1 damage!"
             }
@@ -466,8 +585,8 @@ class GameManager: ObservableObject {
                 resolutionBannerText =
                     "Reverse turns Body Slam into +1 HP for both Bonk and Knight!"
             } else {
-                damageBonk(amount: 1)
-                damageTeammate(actor, amount: 1)
+                damageBonk(amount: 1, source: "Body Slam")
+                damageTeammate(actor, amount: 1, allowRedirect: false, source: "Body Slam")
                 resolutionBannerText =
                     "Body Slam! 1 damage to Bonk and 1 to Knight!"
             }
@@ -482,7 +601,7 @@ class GameManager: ObservableObject {
                 resolutionBannerText =
                     "Reverse turns Missed Throw into +1 HP for \(targetAlly.name)!"
             } else {
-                damageTeammate(targetAlly, amount: 1)
+                damageTeammate(targetAlly, amount: 1, source: "Missed Throw")
                 resolutionBannerText =
                     "Missed Throw hits \(targetAlly.name) for 1 damage!"
             }
@@ -494,11 +613,11 @@ class GameManager: ObservableObject {
 
             if isReversed {
                 healTeammate(targetAlly, amount: 1)
-                damageTeammate(actor, amount: 1)
+                damageTeammate(actor, amount: 1, allowRedirect: false, source: "Reversed Omnivamp")
                 resolutionBannerText =
                     "Reverse flips Omnivamp: \(targetAlly.name) heals 1 and Vampire takes 1!"
             } else {
-                damageTeammate(targetAlly, amount: 1)
+                damageTeammate(targetAlly, amount: 1, source: "Omnivamp")
                 healTeammate(actor, amount: 1)
                 resolutionBannerText =
                     "Omnivamp bites \(targetAlly.name) for 1 and heals Vampire!"
@@ -506,7 +625,7 @@ class GameManager: ObservableObject {
 
         case .healingPotion:
             if isReversed {
-                damageTeammate(actor, amount: 1)
+                damageTeammate(actor, amount: 1, allowRedirect: false, source: "Reversed Healing Potion")
                 resolutionBannerText =
                     "Reverse turns Healing Potion into 1 damage!"
             } else {
@@ -527,30 +646,64 @@ class GameManager: ObservableObject {
                 actor.floatingFeedback = "🍪 \(updatedCount)/\(maxSnackBreaks)"
 
                 if updatedCount >= maxSnackBreaks {
+                    // Instant KO: cannot be saved by the Heal card.
+                    isSnackBreakInstantKO = true
+                    deferGhostForActorID = nil
+
                     let remainingHP = actor.hp
                     if remainingHP > 0 {
-                        damageTeammate(actor, amount: remainingHP)
-                    } else if !actor.isGhost {
-                        actor.stateMachine?.enter(TeammateGhostState.self)
-                        AudioManager.shared.playEffect(named: "ghost_appear")
+                        damageTeammate(actor, amount: remainingHP, allowRedirect: false, source: "3 Snack Breaks")
+                    } else if !(actor.stateMachine?.currentState is TeammateGhostState) {
+                        finalizeGhost(actor, reason: "3 Snack Breaks")
                     }
                     resolutionBannerText =
                         "\(actor.name) took \(maxSnackBreaks)/\(maxSnackBreaks) snack breaks — instant KO!"
                 } else {
                     AudioManager.shared.playEffect(named: "damage")
+                    let remaining = maxSnackBreaks - updatedCount
+                    let warning = remaining == 1 ? " — 1 more = instant KO!" : ""
                     resolutionBannerText =
-                        "\(actor.name) takes a snack break (\(updatedCount)/\(maxSnackBreaks))!"
+                        "\(actor.name) takes a snack break (\(updatedCount)/\(maxSnackBreaks)\(warning))!"
                 }
             }
 
-        case .removeArmor,
-             .holyShield,
-             .tank,
-             .accidentalSavior:
+        case .removeArmor:
+            resolutionBannerText = isReversed
+                ? "Reverse! \(actor.name) receives double healing this turn!"
+                : "\(actor.name) removes armor and takes double damage this turn!"
 
-            resolutionBannerText = response == .heal
-                ? "Healer heals \(actor.name) for +1 HP!"
-                : "\(actor.name) uses \(move.title)."
+        case .holyShield:
+            resolutionBannerText = isReversed
+                ? "Reverse! Bonk receives double healing this turn!"
+                : "Holy Shield protects Bonk from all damage this turn!"
+
+        case .tank:
+            resolutionBannerText = isReversed
+                ? "Reverse! Damage intended for allies heals them this turn!"
+                : "\(actor.name) tanks all damage intended for allies this turn!"
+
+        case .accidentalSavior:
+            resolutionBannerText = isReversed
+                ? "Reverse! Damage intended for Bonk heals Bonk this turn!"
+                : "\(actor.name) takes all damage intended for Bonk this turn!"
+        }
+
+        // Apply the Healer's Heal Card AFTER all damage in this step (unless KO'd by 3 snacks).
+        deferGhostForActorID = nil
+
+        if hasHealCard && !isSnackBreakInstantKO {
+            healTeammate(actor, amount: 1, allowReviveFromZero: true)
+            addStepBannerNote("+1 HP healed!")
+        }
+
+        if !stepBannerNotes.isEmpty {
+            resolutionBannerText += " (" + stepBannerNotes.joined(separator: " · ") + ")"
+        }
+
+        // Finalize ghost and trigger card theft if the actor is still at 0 HP after healing.
+        let isAlreadyInGhostState = actor.stateMachine?.currentState is TeammateGhostState
+        if actor.hp <= 0 && !isAlreadyInGhostState {
+            finalizeGhost(actor, reason: deathReasons[actor.id] ?? move.title)
         }
     }
 
@@ -558,17 +711,51 @@ class GameManager: ObservableObject {
 
     private func damageTeammate(
         _ teammate: Teammate,
-        amount: Int
+        amount: Int,
+        allowRedirect: Bool = true,
+        source: String = "damage"
     ) {
         guard !teammate.isGhost else { return }
 
+        // Reverse + Tank: heal whoever was supposed to be harmed instead.
+        if allowRedirect && tankReversed {
+            addStepBannerNote("Reversed Tank heals \(teammate.name)!")
+            healTeammate(teammate, amount: amount)
+            return
+        }
+
+        // Tank: redirect ally damage to Knight.
+        if allowRedirect,
+           let tankID = tankTeammateID,
+           tankID != teammate.id,
+           let tank = teammates.first(where: { $0.id == tankID && !$0.isGhost }) {
+            addStepBannerNote("\(tank.name) tanked damage for \(teammate.name)!")
+            damageTeammate(
+                tank,
+                amount: amount,
+                allowRedirect: false,
+                source: "Tanking \(source) for \(teammate.name)"
+            )
+            return
+        }
+
+        // Remove Armor: double incoming damage.
+        let hasDoubleDamage = doubleDamageTeammateIDs.contains(teammate.id)
+        let finalAmount = hasDoubleDamage ? amount * 2 : amount
+
+        if hasDoubleDamage {
+            addStepBannerNote("\(teammate.name) took double damage (-\(finalAmount))!")
+        }
+
         let previousHP = teammate.hp
-        teammate.hp = max(0, teammate.hp - amount)
+        teammate.hp = max(0, teammate.hp - finalAmount)
         guard teammate.hp < previousHP else { return }
 
         AudioManager.shared.playEffect(named: "damage")
+        let totalStepDamage = (stepDamageTaken[teammate.id] ?? 0) + finalAmount
+        stepDamageTaken[teammate.id] = totalStepDamage
         teammate.feedbackIsHeal = false
-        teammate.floatingFeedback = "-\(amount)"
+        teammate.floatingFeedback = "-\(totalStepDamage)"
 
         withAnimation(
             .easeInOut(duration: 0.12)
@@ -584,32 +771,57 @@ class GameManager: ObservableObject {
         }
 
         if teammate.hp == 0 {
-            if let card = teammate.assignedCard {
-                stolenCards[teammate.id] = card
-                pendingThefts.append(GhostTheft(id: teammate.id, card: card))
+            deathReasons[teammate.id] = source
+            if deferGhostForActorID != teammate.id {
+                finalizeGhost(teammate, reason: source)
             }
-            teammate.stateMachine?.enter(
-                TeammateGhostState.self
-            )
-            AudioManager.shared.playEffect(named: "ghost_appear")
         }
+    }
+
+    private func finalizeGhost(_ teammate: Teammate, reason: String) {
+        guard !(teammate.stateMachine?.currentState is TeammateGhostState) else { return }
+
+        deathReasons[teammate.id] = reason
+        if let card = teammate.assignedCard {
+            stolenCards[teammate.id] = card
+            pendingThefts.append(GhostTheft(id: teammate.id, card: card))
+        }
+        teammate.stateMachine?.enter(
+            TeammateGhostState.self
+        )
+        AudioManager.shared.playEffect(named: "ghost_appear")
     }
 
     private func healTeammate(
         _ teammate: Teammate,
-        amount: Int
+        amount: Int,
+        allowReviveFromZero: Bool = false
     ) {
-        guard !teammate.isGhost else { return }
+        if !allowReviveFromZero {
+            guard !teammate.isGhost else { return }
+        } else {
+            guard !(teammate.stateMachine?.currentState is TeammateGhostState) else { return }
+        }
+
+        // Reverse + Remove Armor: double incoming healing.
+        let hasDoubleHeal = doubleHealTeammateIDs.contains(teammate.id)
+        let finalAmount = hasDoubleHeal ? amount * 2 : amount
+
+        if hasDoubleHeal {
+            addStepBannerNote("\(teammate.name) received double healing (+\(finalAmount))!")
+        }
 
         let previousHP = teammate.hp
 
         teammate.hp = min(
             teammate.maxHp,
-            teammate.hp + amount
+            teammate.hp + finalAmount
         )
 
+        let totalStepHeal = (stepHealReceived[teammate.id] ?? 0) + finalAmount
+        stepHealReceived[teammate.id] = totalStepHeal
         teammate.feedbackIsHeal = true
-        teammate.floatingFeedback = "+\(amount) ♥"
+        teammate.floatingFeedback = "+\(totalStepHeal) ♥"
 
         // Only play the healing effect when HP actually increases.
         if teammate.hp > previousHP {
@@ -617,7 +829,37 @@ class GameManager: ObservableObject {
         }
     }
 
-    private func damageBonk(amount: Int) {
+    private func damageBonk(amount: Int, source: String = "attack") {
+        // Reverse + Accidental Savior: heal Bonk instead of harming.
+        if saviorReversed {
+            addStepBannerNote("Reversed Accidental Savior healed Bonk!")
+            healBonk(amount: amount)
+            return
+        }
+
+        // Holy Shield: Bonk takes no damage this turn.
+        if bonkShielded {
+            addStepBannerNote("Blocked by Holy Shield!")
+            bonkDamagePopup = "BLOCKED"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                self.bonkDamagePopup = nil
+            }
+            return
+        }
+
+        // Accidental Savior: redirect Bonk's damage to Vampire.
+        if let saviorID = saviorTeammateID,
+           let savior = teammates.first(where: { $0.id == saviorID && !$0.isGhost }) {
+            addStepBannerNote("\(savior.name) took the hit for Bonk!")
+            damageTeammate(
+                savior,
+                amount: amount,
+                allowRedirect: false,
+                source: "Accidental Savior blocking \(source)"
+            )
+            return
+        }
+
         let previousHP = bonkHP
         bonkHP = max(0, bonkHP - amount)
         guard bonkHP < previousHP else { return }
@@ -641,12 +883,19 @@ class GameManager: ObservableObject {
     }
 
     private func healBonk(amount: Int) {
+        // Reverse + Holy Shield: Bonk receives double healing.
+        let finalAmount = bonkDoubleHeal ? amount * 2 : amount
+
+        if bonkDoubleHeal {
+            addStepBannerNote("Bonk received double healing (+\(finalAmount))!")
+        }
+
         let previousHP = bonkHP
-        bonkHP = min(5, bonkHP + amount)
+        bonkHP = min(5, bonkHP + finalAmount)
         guard bonkHP > previousHP else { return }
 
         AudioManager.shared.playEffect(named: "heal")
-        bonkDamagePopup = "+\(amount) ♥"
+        bonkDamagePopup = "+\(finalAmount) ♥"
 
         DispatchQueue.main.asyncAfter(
             deadline: .now() + 0.6
@@ -696,6 +945,7 @@ class GameManager: ObservableObject {
 
     func resetGame() {
         withAnimation {
+            clearTurnWideEffects()
             snackBreaksTaken.removeAll()
             pendingThefts.removeAll()
             stolenCards.removeAll()
@@ -724,4 +974,3 @@ class GameManager: ObservableObject {
         inspectedTeammate = nil
     }
 }
-
