@@ -424,11 +424,11 @@ struct GameBoardView: View {
         guard let card else { return "Long press a card for details, or drag it onto a teammate to play." }
         switch card {
         case .heal:
-            return "Heal (+1 HP): Restore one health point to the teammate who receives this card. Drag the card onto a teammate to assign it."
+            return "Heal (+1 HP): Restores 1 HP to this teammate after their move. Drag the card onto a teammate to assign it."
         case .reverse:
-            return "Reverse: Redirect incoming damage according to the game's Reverse rules. Drag the card to assign it."
+            return "Reverse: Flips the effect of this teammate's move (damage becomes healing, and healing becomes damage). Drag the card to assign it."
         case .doNothing:
-            return "Do Nothing: Assign no healing or damage redirection for this action. Drag the card to a teammate to choose this option."
+            return "Do Nothing: Lets this teammate's move play out normally. Drag the card to a teammate to choose this option."
         }
     }
 
