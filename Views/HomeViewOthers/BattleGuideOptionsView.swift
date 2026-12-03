@@ -90,7 +90,7 @@ struct BattleGuideOptionsView: View {
                     }
 
                     helpRow(
-                        "Cards & Characters",
+                        "Rulebook",
                         icon: "book.closed.fill",
                         note: "Read abilities, effects and battle rules"
                     ) {
